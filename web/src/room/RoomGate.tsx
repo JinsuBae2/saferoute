@@ -36,10 +36,11 @@ export function RoomGate({ children }: { children: ReactNode }) {
     return () => { alive.current = false; };
   }, []);
 
-  const lost = useCallback(() => {
+  const lost = useCallback((wasInside: boolean) => {
     // 방이 사라졌다. 그 방의 소리를 끊고, 조용히 다른 곳으로 잇지 않고 종료를 알린다.
+    // 방 안에 있다가 사라졌으면(만료·서버 재시작·다른 탭에서 종료) 언제나 종료로 알린다.
     stopSound();
-    const had = rememberedRoom() !== null;
+    const had = wasInside || rememberedRoom() !== null;
     rememberRoom(null);
     setPhase({ kind: had ? "ENDED" : "NONE" });
   }, []);
@@ -52,7 +53,7 @@ export function RoomGate({ children }: { children: ReactNode }) {
       setPhase({ kind: "READY", room });
     }).catch((error: unknown) => {
       if (abort.signal.aborted) return;
-      if (isGone(error)) lost();
+      if (isGone(error)) lost(false);
       else if (error instanceof ApiError && error.code === "ROOMS_UNAVAILABLE") setPhase({ kind: "UNAVAILABLE" });
       else setPhase({ kind: "ERROR", message: "체험방 서버에 연결하지 못했습니다. 잠시 뒤 다시 확인해 주세요." });
     });
@@ -63,7 +64,7 @@ export function RoomGate({ children }: { children: ReactNode }) {
   const ready = phase.kind === "READY";
   useEffect(() => {
     if (!ready) return;
-    return startPolling(fetchRoom, (room) => setPhase({ kind: "READY", room }), (error) => { if (isGone(error)) lost(); }, 3000);
+    return startPolling(fetchRoom, (room) => setPhase({ kind: "READY", room }), (error) => { if (isGone(error)) lost(true); }, 3000);
   }, [ready, lost]);
 
   async function start() {
