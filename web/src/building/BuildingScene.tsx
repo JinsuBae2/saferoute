@@ -18,7 +18,7 @@ import { buildHangingSign, createFigure, createFire, createSmokeSprite, disposeT
 import { insidePolygon, visibleWalls, wallBox } from "./geometry";
 import type { StairTravel } from "./stairs";
 import { alongStair, flightSteps, stairLanding, stairLink, stairTravel } from "./stairs";
-import { EXIT_RUN_LENGTH, facadeColumns, facadeParts } from "./facade";
+import { doorFacing, EXIT_RUN_LENGTH, facadeColumns, facadeParts } from "./facade";
 import { sceneLabels, visibleLabelIndexes } from "./display";
 import type { IconKind } from "./icons";
 import type { PeopleCount, Person } from "./people";
@@ -74,6 +74,8 @@ const FOV = 50;
 
 /** 대피 인원이 걷는 속도(m/s). 보통 걸음에 가깝게 두어 연기가 번지는 동안 경로가 바뀌는 것이 보이게 한다. */
 const PEOPLE_SPEED = 1.2;
+/** 1인칭에서 계단을 걸을 때 시선이 향하는 앞쪽 거리(m). 계단참 폭(약 2m)보다 조금 길어야 꺾이기 전에 다음 줄이 보인다. */
+const STAIR_LOOK_AHEAD = 2.4;
 
 /** 출구에서 미끄럼틀을 타고 빠져나가는 시간(초)과 미끄럼틀의 길이·낙차(m). */
 const SLIDE_SECONDS = 1.8;
@@ -102,6 +104,8 @@ type Props = {
   readonly followIndex?: number | null;
   /** 3D에서 사람을 눌렀거나(순번), 따라가던 사람이 빠져나갔을 때(null). */
   readonly onFollow?: (index: number | null) => void;
+  /** 1인칭으로 따라가는 사람의 위치·시선·지금 경로를 읽는 지점. 출구 유도음이 쓴다. 1인칭이 아니면 null. */
+  readonly onListener?: (pose: { x: number; z: number; yaw: number; nodeId: string; evacuating: boolean } | null) => void;
   /** 전체 안내(지점별 초록 화살표·선)를 그릴지. 꺼도 지점·유도등·위험·선택 경로는 남는다. */
   readonly showGuidance?: boolean;
   readonly state: StateSnapshot;
@@ -376,7 +380,7 @@ function nameSprite(text: string, viewportHeight: number): THREE.Sprite | null {
   return sprite;
 }
 
-export function BuildingScene({ geometry, building, display, showNames = true, showGuidance = true, showPeople = false, stale = false, onPeople, followIndex = null, onFollow, state, smokeByZone, visibleFloors, spread, view, highlightSourceId, journey = null, onPickNode }: Props) {
+export function BuildingScene({ geometry, building, display, showNames = true, showGuidance = true, showPeople = false, stale = false, onPeople, followIndex = null, onFollow, onListener, state, smokeByZone, visibleFloors, spread, view, highlightSourceId, journey = null, onPickNode }: Props) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const handlesRef = useRef<Handles | null>(null);
   // 장면은 한 번만 만들므로 최신 콜백을 참조로 넘긴다.
@@ -402,9 +406,9 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
   );
 
   // 그리기 반복은 한 번만 만들어지므로, 매번 바뀌는 값은 참조로 넘긴다.
-  const liveRef = useRef({ state, nodeById, lift, visibleFloors, onPeople, smokeByZone, follow: followIndex, onFollow, showPeople, stale, geometry, building, wallHeight: followIndex !== null ? geometry.floor_height - geometry.slab_thickness : geometry.wall_height });
+  const liveRef = useRef({ state, nodeById, lift, visibleFloors, onPeople, smokeByZone, follow: followIndex, onFollow, onListener, showPeople, stale, geometry, building, wallHeight: followIndex !== null ? geometry.floor_height - geometry.slab_thickness : geometry.wall_height });
   useEffect(() => {
-    liveRef.current = { state, nodeById, lift, visibleFloors, onPeople, smokeByZone, follow: followIndex, onFollow, showPeople, stale, geometry, building, wallHeight: followIndex !== null ? geometry.floor_height - geometry.slab_thickness : geometry.wall_height };
+    liveRef.current = { state, nodeById, lift, visibleFloors, onPeople, smokeByZone, follow: followIndex, onFollow, onListener, showPeople, stale, geometry, building, wallHeight: followIndex !== null ? geometry.floor_height - geometry.slab_thickness : geometry.wall_height };
   });
 
   // 1) 렌더러·카메라·조작. 한 번만 만든다.
@@ -572,6 +576,7 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
     let viewYaw = 0;
     let viewPitch = 0;
     let lastFollow: number | null = null;
+    let lastListenerAt = 0;
     const stairCache: { lift: unknown; geometry: unknown; building: unknown; paths: Map<string, StairTravel | null> } = { lift: null, geometry: null, building: null, paths: new Map() };
     const movePeople = (seconds: number, time: number) => {
       const people = peopleRef.current;
@@ -602,8 +607,7 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
       stepPeople(
         people.list,
         routes,
-        // 연결이 끊겨 상태가 오래됐으면 옛 경로로 걷지 않고 선다.
-        live.state.controller_mode === "EMERGENCY" && !live.stale,
+        live.state.controller_mode === "EMERGENCY",
         (from, to) => {
           // 계단은 실제로 걷는 꺾은선 길이로 잰다. 곧은 거리로 재면 계단에서만 몇 배 빨라진다.
           const stair = stairPath(from, to);
@@ -613,8 +617,11 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
           return a === undefined || b === undefined ? 1 : Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
         },
         seconds * PEOPLE_SPEED,
+        // 연결이 끊겨 상태가 오래됐으면 옛 경로로 걷지 않고 선다.
+        !live.stale,
       );
       let sliding = false;
+      let gazeYaw: number | null = null;
       people.list.forEach((person, index) => {
         const figure = people.figures[index];
         const marker = people.markers[index];
@@ -642,7 +649,15 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
         } else if (person.to !== null) {
           const path = stairPath(person.from, person.to);
           const to = at(person.to);
-          if (path !== null) ({ point, heading } = alongStair(path, person.progress));
+          if (path !== null) {
+            ({ point, heading } = alongStair(path, person.progress));
+            if (index === live.follow) {
+              // 계단에서는 발밑 구간이 아니라 두어 걸음 앞을 본다. 계단참에 닿기 전에 미리 돌기 시작해
+              // 꺾이는 동안 정면 벽만 보이는 시간을 줄인다. 걷는 길과 벽은 그대로다.
+              const ahead = alongStair(path, person.progress + STAIR_LOOK_AHEAD / Math.max(path.length, 0.01)).point.sub(point);
+              if (ahead.x * ahead.x + ahead.z * ahead.z > 0.04) gazeYaw = Math.atan2(ahead.x, ahead.z);
+            }
+          }
           else if (to !== null) {
             heading = to.clone().sub(from);
             point = from.clone().lerp(to, person.progress);
@@ -668,13 +683,14 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
         marker.material.color.setHex(person.status === "STUCK" ? COLOR.personStuck : COLOR.person);
       });
       const count = countPeople(people.list);
-      const key = `${count.moving}/${count.out}/${count.stuck}`;
+      const key = `${count.moving}/${count.out}/${count.stuck}/${count.waiting}`;
       if (key !== people.key) {
         people.key = key;
         live.onPeople?.(count);
       }
       // 1인칭: 고른 사람의 눈높이에서 걷는 방향을 본다.
       const justPicked = live.follow !== lastFollow;
+      if (live.follow === null && lastFollow !== null) live.onListener?.(null);
       lastFollow = live.follow;
       if (live.follow === null) return;
       const followed = people.list[live.follow];
@@ -699,13 +715,20 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
         if (other !== figure && other.group.visible && other.group.position.distanceTo(figure.group.position) < 1.1) other.group.visible = false;
       }
       // 가까운 쪽으로 천천히 돌아 갈림길에서 화면이 홱 꺾이지 않게 한다.
-      const turn = Math.atan2(Math.sin(people.yaw[live.follow] - viewYaw), Math.cos(people.yaw[live.follow] - viewYaw));
-      viewYaw += turn * Math.min(1, seconds * 4);
+      const wanted = gazeYaw ?? people.yaw[live.follow];
+      const turn = Math.atan2(Math.sin(wanted - viewYaw), Math.cos(wanted - viewYaw));
+      viewYaw += turn * Math.min(1, seconds * (gazeYaw === null ? 4 : 6));
       // 계단에서는 발 디딜 쪽을 본다. 내려갈 때는 아래를, 올라갈 때는 위를 향하고, 미끄럼틀에서는 내려다본다.
       const slope = Math.max(-0.75, Math.min(0.5, people.slope[live.follow]));
       const pitch = sliding ? -0.35 : -0.05 + slope * 0.9;
       viewPitch += (pitch - viewPitch) * Math.min(1, seconds * 4);
       camera.rotation.set(viewPitch, viewYaw + Math.PI, 0, "YXZ");
+      if (time - lastListenerAt > 0.25) {
+        lastListenerAt = time;
+        // 계단을 걷는 동안의 지점은 떠나온 층의 계단 지점이다. 아래층에 닿아야 그 층의 출구 유도음 대상이 된다.
+        live.onListener?.({ x: camera.position.x, z: camera.position.z, yaw: viewYaw, nodeId: followed.from,
+          evacuating: followed.started === true && followed.status !== "OUT" });
+      }
       const zoneId = live.nodeById.get(followed.from)?.zone_id;
       handles.fog.density = 0.012 + 0.11 * (zoneId === undefined ? 0 : live.smokeByZone?.get(zoneId) ?? 0);
     };
@@ -835,7 +858,7 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
     const nodes = new Map(building.nodes.map((node) => [node.node_id, node]));
     const facing = list.map((person) => {
       const here = nodes.get(person.from);
-      const ahead = nodes.get(building.edges.find((edge) => edge.from_node_id === person.from)?.to_node_id ?? "");
+      const ahead = nodes.get(doorFacing(building).get(person.from) ?? "");
       return here === undefined || ahead === undefined ? 0 : Math.atan2(ahead.position.x - here.position.x, ahead.position.z - here.position.z);
     });
     peopleRef.current = { list, group, figures, markers, yaw: facing, slope: list.map(() => 0), slide: list.map(() => 0), key: "" };
@@ -871,7 +894,7 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
     clearGroup(handles.smokeGroup);
     handles.smokePuffs = [];
     handles.signFaces = new Map();
-    const edgeByDoor = new Map(building.edges.filter((edge) => edge.kind === "DOOR").map((edge) => [edge.from_node_id, edge.to_node_id]));
+    const edgeByDoor = doorFacing(building);
 
     // 1인칭에서는 벽을 천장까지 올려 옆방이 넘겨다보이지 않게 한다. 평소에는 위에서 들여다보도록 낮게 둔다.
     const wallHeight = firstPersonView ? geometry.floor_height - geometry.slab_thickness : geometry.wall_height;
@@ -972,6 +995,8 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
         [facade.glass, new THREE.MeshLambertMaterial({ color: COLOR.glass, transparent: true, opacity: 0.32, depthWrite: false })],
         [facade.frames, new THREE.MeshLambertMaterial({ color: COLOR.frame })],
         [facade.band, concrete()],
+        // 대피 출구로 쓰지 않는 외부 문 후보. 문은 있되 닫혀 있다. 실제 출입문인지는 미확인(U06)이다.
+        [facade.closedDoors, new THREE.MeshLambertMaterial({ color: COLOR.door })],
       ] as const) {
         const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), material, parts.length);
         parts.forEach((part, index) => {
