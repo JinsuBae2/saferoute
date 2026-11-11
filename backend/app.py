@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from threading import RLock
+from weakref import WeakValueDictionary
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -21,7 +21,9 @@ from .contracts.messages import (
 from .contracts.building import Building
 from .contracts.messages import SimulationState
 from .controller import Controller
+from .reader import SnapshotReader
 from .rooms import COOKIE, INTERNAL_HEADER, ROOM_HEADER, RoomError, RoomManager
+from scenario_runner.runner import SimulationUnavailable
 
 ROOT = Path(__file__).resolve().parents[1]
 LOGGER = logging.getLogger(__name__)
@@ -82,18 +84,20 @@ def room_explainer(runs_root):
     return lambda room: Service(config, invoke, Journal(Path(runs_root) / "rooms" / room.room_id / "explanations"))
 
 
-def control_routes(controller_of):
+def control_routes(controller_of, read_snapshot):
     """The controller API once, for whichever controller the request belongs to (shared demo or a room)."""
     router = APIRouter()
 
     @router.get("/session", response_model=Session)
-    def session(request: Request): return controller_of(request).session()
+    async def session(request: Request):
+        snapshot = await read_snapshot(await asyncio.to_thread(controller_of, request))
+        return Session(**snapshot.model_dump(include=set(Session.model_fields)))
 
     @router.get("/building", response_model=Building)
     def get_building(request: Request): return controller_of(request).building.model_copy(deep=True)
 
     @router.get("/state", response_model=StateSnapshot)
-    def state(request: Request): return controller_of(request).snapshot()
+    async def state(request: Request): return await read_snapshot(await asyncio.to_thread(controller_of, request))
 
     @router.post("/events", response_model=EventReceipt)
     def events(request: Request, payload: ObservationEvent):
@@ -128,6 +132,7 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
         root = runs_dir or Path(os.environ.get("SAFEROUTE_RUNS_DIR",str(ROOT / "runs")))
         app.state.controller = Controller(configured_building, root, clock=clock,
             operator_id=operator_id or os.environ.get("SAFEROUTE_OPERATOR_ID","local-operator"))
+        app.state.readers = WeakValueDictionary()
         # Personal rooms are opt-in: they need a scenario that can start by itself on this building.
         app.state.rooms = rooms
         scenario_file = os.environ.get("SAFEROUTE_ROOM_SCENARIO_FILE")
@@ -144,12 +149,15 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
             for task in tasks:
                 task.cancel()
                 with suppress(asyncio.CancelledError): await task
-            if app.state.rooms is not None:
-                await asyncio.to_thread(app.state.rooms.shutdown)
+            await asyncio.gather(*(reader.close() for reader in list(app.state.readers.values())))
             try:
-                await asyncio.to_thread(app.state.controller.close)
-            except ContractError:
-                LOGGER.exception("Run could not be finalized; logs remain incomplete")
+                if app.state.rooms is not None:
+                    await asyncio.to_thread(app.state.rooms.shutdown)
+            finally:
+                try:
+                    await asyncio.to_thread(app.state.controller.close)
+                except ContractError:
+                    LOGGER.exception("Run could not be finalized; logs remain incomplete")
 
     app = FastAPI(title="saferoute observation API", version="0.1.0", lifespan=lifespan)
 
@@ -161,7 +169,13 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
 
     @app.exception_handler(ContractError)
     async def contract_error(request, error):
-        return JSONResponse(status_code=error.status_code,content=error.to_response().model_dump(mode="json"))
+        headers = {"Retry-After": "1"} if error.code == "CONTROLLER_BUSY" else None
+        return JSONResponse(status_code=error.status_code,content=error.to_response().model_dump(mode="json"),headers=headers)
+
+    @app.exception_handler(SimulationUnavailable)
+    async def simulation_unavailable(request, error):
+        return JSONResponse(status_code=503, headers={"Retry-After": "1"},
+            content={"error":{"code":"CONTROLLER_UNAVAILABLE","message":str(error),"field":None}})
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, error):
@@ -199,6 +213,13 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
         if ROOM_HEADER in request.headers:
             return manager().internal(request.headers[ROOM_HEADER], request.headers.get(INTERNAL_HEADER)).controller
         return app.state.controller
+
+    async def read_snapshot(controller):
+        # Active reads keep their reader alive; idle readers must not retain ended rooms.
+        reader = app.state.readers.get(controller)
+        if reader is None:
+            reader = app.state.readers[controller] = SnapshotReader(controller)
+        return await reader.read()
 
     def set_cookie(request, response, token):
         secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
@@ -252,8 +273,11 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
     # Preview frames: written only by the room's AI worker (internal credential), read only by that room's browser.
     def preview_store(room):
         from preview_worker.store import Store
-        clock_now = rooms_clock()
-        return room.extras.setdefault("preview", Store(clock_now) if clock_now else Store())
+        with room.extras_lock:
+            if room.closed:
+                raise RoomError(401, "ROOM_NOT_FOUND", "체험이 종료되었습니다. 새 체험을 시작해 주세요")
+            clock_now = rooms_clock()
+            return room.extras.setdefault("preview", Store(clock_now) if clock_now else Store())
 
     def rooms_clock():
         clock_of_rooms = manager().clock
@@ -298,19 +322,21 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
         rooms, room = manager(), own_room(request)
         if rooms.explainer is None:
             raise RoomError(503, "EXPLANATION_UNAVAILABLE", "이 서버에는 상황 설명이 연결되어 있지 않습니다")
-        with rooms.lock:
-            # One explanation service per room; it only ever sees that room's state.
+        # Creation may write to disk. Serialize only this room, including its cleanup.
+        with room.extras_lock:
+            if room.closed:
+                raise RoomError(401, "ROOM_NOT_FOUND", "체험이 종료되었습니다. 새 체험을 시작해 주세요")
             service = room.extras.get("explanation") or room.extras.setdefault("explanation", rooms.explainer(room))
-            gate = room.extras.setdefault("explanation_lock", RLock())
-        with gate:
+            if room.closed:
+                raise RoomError(401, "ROOM_NOT_FOUND", "체험이 종료되었습니다. 새 체험을 시작해 주세요")
             value = service.tick(room.controller.snapshot())
             # Same re-check as the standalone reader: READY must still match the state after journal I/O.
             if value.status == "READY": value = service.tick(room.controller.snapshot())
         return JSONResponse(value.model_dump(mode="json"), headers={
             "X-Explanation-Server-Time": service.utcnow().isoformat().replace("+00:00", "Z")})
 
-    app.include_router(control_routes(lambda request: own_room(request).controller), prefix="/api/room")
-    app.include_router(control_routes(shared_or_internal), prefix="/api")
+    app.include_router(control_routes(lambda request: own_room(request).controller, read_snapshot), prefix="/api/room")
+    app.include_router(control_routes(shared_or_internal, read_snapshot), prefix="/api")
 
     @app.get("/api/health")
     def health(): return {"status":"ok"}

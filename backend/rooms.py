@@ -11,7 +11,7 @@ import hmac
 import logging
 import secrets
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 import time
 from uuid import uuid4
 
@@ -84,7 +84,9 @@ class Room:
         self.closed = False
         # True while the server is running this room's step, so steps never overlap or queue up.
         self.busy = False
+        self.close_finished = False
         # Per-room extras created on demand by the HTTP layer (preview store, explanation service).
+        self.extras_lock = RLock()
         self.extras = {}
 
     def step(self):
@@ -112,6 +114,7 @@ class AiQueue:
     still arrive late carry the old run_id and are refused by that room's controller.
     """
     KILL_AFTER_SECONDS = 5
+    REAP_AFTER_SECONDS = 1
 
     def __init__(self, launch=None):
         # launch(room, run_id) -> handle with poll() -> None | exit code, terminate() and kill(). None: no model/video here.
@@ -122,6 +125,7 @@ class AiQueue:
         # A job told to stop still holds the single slot until its process has really exited.
         self.stopping = None  # {"handle", "kill_at", "killed"}
         self.now = time.monotonic
+        self.closed = False
 
     def status(self, room):
         run_id = room.runner.run_id
@@ -142,6 +146,8 @@ class AiQueue:
             raise RoomError(503, "AI_UNAVAILABLE", "이 서버에는 영상 AI 분석이 연결되어 있지 않습니다")
         run_id = room.runner.run_id
         with self.lock:
+            if self.closed:
+                raise RoomError(503, "AI_SHUTTING_DOWN", "영상 AI 분석을 종료하고 있습니다")
             # One job per room and run: repeated requests cannot grow the queue.
             if not any(job["room_id"] == room.room_id and job["run_id"] == run_id for job in self.jobs):
                 self.finished.pop(room.room_id, None)
@@ -158,9 +164,43 @@ class AiQueue:
             for job in mine:
                 if job["handle"] is None: continue
                 # Ask it to stop, but keep the slot: terminate() returning is not the process being gone.
-                self.stopping = {"handle": job["handle"], "kill_at": self.now() + self.KILL_AFTER_SECONDS, "killed": False}
-                try: job["handle"].terminate()
-                except Exception: LOGGER.exception("AI job for room %s did not accept the stop request", room.room_id)
+                self._stop(job["handle"])
+
+    def _stop(self, handle):
+        self.stopping = {"handle": handle, "kill_at": self.now() + self.KILL_AFTER_SECONDS, "killed": False}
+        try: handle.terminate()
+        except Exception: LOGGER.exception("AI job did not accept the stop request")
+
+    def _wait_for_stop(self, seconds):
+        deadline = time.monotonic() + seconds
+        while True:
+            with self.lock:
+                if self.stopping is None: return True
+                if self.stopping["handle"].poll() is not None:
+                    self.stopping = None
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0: return False
+            time.sleep(min(.02, remaining))
+
+    def shutdown(self):
+        with self.lock:
+            self.closed = True
+            running = next((job for job in self.jobs if job["handle"] is not None), None)
+            self.jobs.clear()
+            self.finished.clear()
+            if running is not None: self._stop(running["handle"])
+            killed = self.stopping is not None and self.stopping["killed"]
+        if self._wait_for_stop(0 if killed else self.KILL_AFTER_SECONDS): return
+        with self.lock:
+            if self.stopping is None: return
+            if not self.stopping["killed"]:
+                try: self.stopping["handle"].kill()
+                except Exception as error:
+                    raise RuntimeError("AI process could not be killed during shutdown") from error
+                self.stopping["killed"] = True
+        if not self._wait_for_stop(self.REAP_AFTER_SECONDS):
+            raise RuntimeError("AI process did not exit during shutdown")
 
     def step(self, rooms):
         """Collect a finished job, then start the next one that is still valid. rooms: live rooms by id."""
@@ -176,6 +216,7 @@ class AiQueue:
                         except Exception: LOGGER.exception("AI job could not be killed; the AI slot stays taken")
                     return
                 self.stopping = None  # exited and reaped
+            if self.closed: return
             running = next((job for job in self.jobs if job["handle"] is not None), None)
             if running is not None:
                 code = running["handle"].poll()
@@ -204,8 +245,11 @@ class RoomManager:
         self.capacity, self.idle_seconds = capacity, idle_seconds
         self.clock, self.now = clock, now or time.monotonic
         self.lock = RLock()
+        self.changed = Condition(self.lock)
         self.rooms = {}
+        self.closing = {}
         self.preparing = 0
+        self.shutting_down = False
         self.ai = AiQueue(ai_launch)
         # explainer(room) -> explanation Service for that room, or None when explanations are not configured here.
         self.explainer = explainer
@@ -214,12 +258,12 @@ class RoomManager:
         self.internal_token = secrets.token_urlsafe(32)
         # room_id -> what could not be closed cleanly. Such a room's evidence is incomplete, not "ended normally".
         self.close_failures = {}
-        # Each room has at most one step and one closing in flight, so this many workers never lets one room starve another.
+        # Reservations include closing rooms, so old cleanup cannot accumulate and consume all workers.
         self.pool = ThreadPoolExecutor(max_workers=capacity * 3, thread_name_prefix="room")
 
     def availability(self):
         with self.lock:
-            return {"capacity": self.capacity, "in_use": len(self.rooms) + self.preparing}
+            return {"capacity": self.capacity, "in_use": len(self.rooms) + self.preparing + len(self.closing)}
 
     def _build(self):
         """A fully prepared room, or an exception with nothing left running."""
@@ -244,7 +288,9 @@ class RoomManager:
 
     def create(self):
         with self.lock:
-            if len(self.rooms) + self.preparing >= self.capacity:
+            if self.shutting_down:
+                raise RoomError(503, "ROOMS_SHUTTING_DOWN", "개인 체험방을 종료하고 있습니다")
+            if len(self.rooms) + self.preparing + len(self.closing) >= self.capacity:
                 raise RoomError(409, "ROOM_FULL", "현재 체험방이 모두 사용 중입니다")
             self.preparing += 1  # a room being prepared already holds a seat
         room = None
@@ -254,9 +300,13 @@ class RoomManager:
             LOGGER.exception("Room creation failed")
             raise RoomError(503, "ROOM_CREATE_FAILED", "체험방을 준비하지 못했습니다") from error
         finally:
-            with self.lock:
+            with self.changed:
                 self.preparing -= 1
                 if room is not None: self.rooms[room.room_id] = room
+                stopping = self.shutting_down
+                self.changed.notify_all()
+        if stopping:
+            raise RoomError(503, "ROOMS_SHUTTING_DOWN", "개인 체험방을 종료하고 있습니다")
         return room, token
 
     def by_token(self, token):
@@ -282,22 +332,32 @@ class RoomManager:
         with self.lock:
             if self.rooms.pop(room.room_id, None) is None: return False
             room.closed = True
+            self.closing[room.room_id] = room
             return True
 
     def _finish(self, room, reason):
         """Release what a detached room held. May be slow (log writes); never called while holding the manager lock."""
         self._notify(room, reason)
         failures = []
-        steps = [(name, getattr(extra, "close", None)) for name, extra in room.extras.items()]
-        # The controller is closed even if the runner could not write its last record, and the other way round.
-        for name, close in [*steps, ("runner", room.runner.close), ("controller", room.controller.close)]:
-            if close is None: continue
+
+        def finish_component(name, close):
+            if close is None: return
             try: close()
             except Exception as error:
                 LOGGER.exception("Room %s: %s did not close; its evidence is incomplete", room.room_id, name)
                 failures.append(f"{name}: {type(error).__name__}")
-        if failures:
-            with self.lock: self.close_failures[room.room_id] = failures
+
+        with room.extras_lock:
+            for name, extra in room.extras.items():
+                finish_component(name, getattr(extra, "close", None))
+        # The controller is closed even if the runner could not write its last record, and the other way round.
+        for name, close in [("runner", room.runner.close), ("controller", room.controller.close)]:
+            finish_component(name, close)
+        with self.changed:
+            if failures: self.close_failures[room.room_id] = failures
+            room.close_finished = True
+            if not room.busy: self.closing.pop(room.room_id, None)
+            self.changed.notify_all()
 
     def close(self, room, reason):
         """End a room. Safe to repeat: only the first call does anything."""
@@ -312,7 +372,9 @@ class RoomManager:
     @staticmethod
     def _forget_run(room, reason):
         # Preview frames and detections belong to the run that produced them.
-        if reason == "reset": room.extras.pop("preview", None)
+        if reason == "reset":
+            with room.extras_lock:
+                room.extras.pop("preview", None)
 
     def _notify(self, room, reason):
         for listener in self.listeners:
@@ -321,7 +383,11 @@ class RoomManager:
 
     def _step(self, room):
         try: room.step()
-        finally: room.busy = False
+        finally:
+            with self.changed:
+                room.busy = False
+                if room.close_finished: self.closing.pop(room.room_id, None)
+                self.changed.notify_all()
 
     def step_all(self, wait=True):
         """Advance every room once. The server calls this with wait=False so that a slow room,
@@ -333,7 +399,7 @@ class RoomManager:
             rooms = list(self.rooms.values())
         for room in rooms:
             if now - room.last_seen >= self.idle_seconds:
-                # The seat is returned now; finishing its records happens off to the side.
+                # Access ends now; the reservation stays until cleanup and any old step finish.
                 if self._detach(room): started.append(self.pool.submit(self._finish, room, "expired"))
                 continue
             with self.lock:
@@ -348,7 +414,17 @@ class RoomManager:
 
     def shutdown(self):
         with self.lock:
-            rooms = list(self.rooms.values())
-        for room in rooms:
-            self.close(room, "shutdown")
-        self.pool.shutdown(wait=True)
+            self.shutting_down = True
+        try:
+            self.ai.shutdown()
+        finally:
+            try:
+                with self.changed:
+                    self.changed.wait_for(lambda: self.preparing == 0)
+                    rooms = list(self.rooms.values())
+                for room in rooms:
+                    self.close(room, "shutdown")
+                with self.changed:
+                    self.changed.wait_for(lambda: not self.closing)
+            finally:
+                self.pool.shutdown(wait=True)

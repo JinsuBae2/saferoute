@@ -603,8 +603,8 @@ def test_a_room_stuck_while_closing_does_not_hold_back_the_others_and_gets_no_ne
         # 만료 종료가 막혀 있어도 주기 작업은 그것을 기다리지 않았다.
         assert time.monotonic() - began < 5, "주기 작업이 A의 종료 처리를 기다림"
         room_a.runner.tick = lambda: ticks_after.append(1)
-        # 종료가 끝나지 않았어도 자리는 이미 반환됐고, 늦은 요청이 방을 되살리지 못한다.
-        assert manager.availability()["in_use"] == 1
+        # 접근은 즉시 종료하지만 자원 정리가 끝날 때까지 자리는 예약해 둔다.
+        assert manager.availability()["in_use"] == 2
         assert client.get("/api/room/state", headers=a).status_code == 401
         for _ in range(5):
             clock.advance(500)
@@ -675,7 +675,11 @@ def lingering(setup):
 
     manager.ai.launch = launch
     manager.ai.now = lambda: clock.mono / 1000
-    return client, manager, clock, started
+    try:
+        yield client, manager, clock, started
+    finally:
+        for job in started:
+            job.code = -9
 
 
 def test_next_ai_job_waits_until_the_stopped_one_has_really_exited(lingering):
