@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { Building, BuildingDisplay, StateSnapshot } from "@contracts";
+import type { Building, BuildingDisplay, Position, StateSnapshot } from "@contracts";
 import { ApiError, restartSimulation } from "../api/client";
 import { enableSound } from "./alarmSound";
 import { ManualFireControl, manualFireSources } from "./manualFire";
@@ -15,12 +15,13 @@ type Props = {
    * 그래서 관제가 들고 있고 여기서는 보여 주기만 한다(이슈 #21).
    */
   zoneId: string; onZoneId: (zoneId: string) => void;
+  ignitionPosition?: Position | null;
   /** 지금 3D를 누르면 무엇이 정해지는지. 화재 위치를 고르면 내 위치 차례로 넘어간다. */
   pickTarget: "NODE" | "ZONE"; onPickTarget: (target: "NODE" | "ZONE") => void;
 };
 
 /** Keyed by run in the dashboard: reset drops selection and previous receipts. */
-export function ManualFirePanel({ building, display, state, connected, startPicker, hasStart, zoneId, onZoneId, pickTarget, onPickTarget }: Props) {
+export function ManualFirePanel({ building, display, state, connected, startPicker, hasStart, zoneId, onZoneId, ignitionPosition, pickTarget, onPickTarget }: Props) {
   const control = useMemo(() => new ManualFireControl(building, state.run_id), [building, state.run_id]);
   const mounted = useRef(false);
   const busy = useRef(false);
@@ -104,12 +105,13 @@ export function ManualFirePanel({ building, display, state, connected, startPick
         </li>
         <li>
           <div className="manual-fire__actions">
-            <button type="button" className="manual-fire__start" disabled={disabled || !source || !hasStart || active.has(source.source_id)} onClick={() => void act({ kind: "ignite", zoneId })}>시연 시작</button>
+            <button type="button" className="manual-fire__start" disabled={disabled || !source || !hasStart || active.has(source.source_id)} onClick={() => void act({ kind: "ignite", zoneId, position: ignitionPosition })}>시연 시작</button>
             <button type="button" disabled={pending} onClick={() => void restart()}>초기화</button>
             <button type="button" disabled={disabled || !source || !active.has(source.source_id)} onClick={() => void act({ kind: "clear", zoneId })}>선택 화재 해제</button>
             <button type="button" disabled={disabled || activeSources.length === 0} onClick={() => void act({ kind: "clear_all" })}>시험 화재 모두 해제</button>
           </div>
-          <p className="panel__note">시작하면 고른 위치에 화재가 나고 서버가 경로와 유도등 방향을 다시 계산합니다. 초기화는 제어기와 시뮬레이션을 처음 상태로 돌리며, 접속한 모든 화면에 적용됩니다.</p>
+          <p className="panel__note">경보와 대피는 바로 시작합니다. 불과 연기는 고른 지점에서 문·통로를 따라 점차 퍼지고, 위험해진 통로를 피해 안내가 바뀝니다. 시연용 확산이며 실제 화재 예측이 아닙니다.</p>
+          {ignitionPosition && <p className="panel__note">도면에서 찍은 지점이 발화점입니다.</p>}
         </li>
       </ol>
       {activeSources.length > 0 && <ul>{activeSources.map((item) => <li key={item.source_id}>{name(item.zone_id)} · 시험 화재</li>)}</ul>}
