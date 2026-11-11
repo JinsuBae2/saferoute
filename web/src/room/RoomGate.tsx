@@ -110,7 +110,7 @@ export function RoomGate({ children }: { children: ReactNode }) {
             {phase.room.status === "FAILED" && " · 이 방의 시뮬레이션이 멈췄습니다. 초기화하거나 종료 후 다시 시작해 주세요"}
           </span>
           <span className="room-bar__actions">
-            <Link className="chip" to="/">공동 시연 보기</Link>
+            <Link className="chip" to="/shared">공동 시연 보기</Link>
             <button type="button" className="chip" disabled={busy} onClick={() => void end()}>체험 종료</button>
           </span>
         </div>
@@ -133,7 +133,7 @@ export function RoomGate({ children }: { children: ReactNode }) {
           </button>
         )}
         <p className="panel__note">
-          로그인은 없습니다. 같은 브라우저의 다른 탭은 같은 방을 씁니다. <Link to="/">공동 시연 보기</Link>
+          로그인은 없습니다. 같은 브라우저의 다른 탭은 같은 방을 씁니다. <Link to="/shared">공동 시연 보기</Link>
         </p>
       </section>
     </main>
