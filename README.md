@@ -124,7 +124,8 @@ python -m uvicorn backend.app:create_app --factory --host 127.0.0.1 --port 8000 
 - 방 번호는 초기화해도 유지되고, 실행 번호(run_id)는 `POST /api/room/sim/restart`마다 새로 발급됩니다. 이전 실행의 요청·AI 결과는 `RUN_MISMATCH`로 거부됩니다.
 - 종료: `DELETE /api/room`. 사용자 화면의 요청이 10분 동안 없으면 자동 종료합니다. 실행기와 AI 같은 내부 요청은 이 시간을 늘리지 않습니다. 종료해도 실행 증거는 `runs/rooms/<방 번호>/<run_id>/`에 남습니다.
 - 서버를 다시 시작하면 진행 중이던 방은 사라지고, 화면은 "체험이 종료되었습니다. 새 체험을 시작해 주세요"를 보여 줍니다.
-- 영상 AI는 서버 전체에서 한 번에 한 방만 분석하고 나머지는 대기합니다. `SAFEROUTE_AI_CONFIG_FILE`, `SAFEROUTE_AI_VIDEO_FILE`이 실제 파일을 가리킬 때만 켜지고, 아니면 화면에 "미연결"로 표시합니다. 작업기는 `SAFEROUTE_SELF_ORIGIN`(기본 `http://127.0.0.1:8000`)으로 접속하며 브라우저 쿠키가 아닌 내부 증표를 씁니다.
+- 방마다 따로 진행합니다. 한 방의 기록 저장이나 종료가 늦어져도 다른 방의 시뮬레이션과 감지 정보 갱신은 계속됩니다. 아직 이전 작업 중인 방은 그 주기를 건너뛸 뿐 작업이 쌓이지 않습니다.
+- 영상 AI는 서버 전체에서 한 번에 한 방만 분석하고 나머지는 대기합니다. 방 종료·초기화로 분석을 멈출 때는 그 프로세스가 실제로 끝난 것을 확인한 뒤에야 다음 방의 분석을 시작합니다(5초 안에 끝나지 않으면 강제 종료를 보내고 계속 기다립니다). `SAFEROUTE_AI_CONFIG_FILE`, `SAFEROUTE_AI_VIDEO_FILE`이 실제 파일을 가리킬 때만 켜지고, 아니면 화면에 "미연결"로 표시합니다. 작업기는 `SAFEROUTE_SELF_ORIGIN`(기본 `http://127.0.0.1:8000`)으로 접속하며 브라우저 쿠키가 아닌 내부 증표를 씁니다.
 - 방의 상황 설명은 `SAFEROUTE_EXPLANATION_CONFIG`가 있을 때만 켜집니다.
 - 부하 확인: `python -m tools.room_load --origin http://127.0.0.1:8000 --minutes 30 --server-pid <PID>`. 집중 검사: `python -m pytest tests/test_rooms.py -q`.
 

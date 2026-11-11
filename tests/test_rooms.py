@@ -503,3 +503,253 @@ def test_explanation_is_reported_unavailable_when_not_configured(setup):
     a = enter(client)
     missing = client.get("/api/room/explanations/current", headers=a)
     assert missing.status_code == 503 and missing.json()["error"]["code"] == "EXPLANATION_UNAVAILABLE"
+
+
+# ---- 한 방의 지연·종료가 다른 방과 서버 전체를 막지 않는지 ----
+
+def wait_until(condition, seconds=3):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition(): return True
+        time.sleep(.01)
+    return condition()
+
+
+def sim_time(client, who):
+    return client.get("/api/room/sim/state", headers=who).json()["simulation_time_ms"]
+
+
+def test_a_slow_room_does_not_hold_back_the_others_and_its_work_does_not_pile_up(setup):
+    client, manager, clock = setup
+    a, b = enter(client), enter(client)
+    room_a = manager.rooms[client.get("/api/room", headers=a).json()["room_id"]]
+    room_b = manager.rooms[client.get("/api/room", headers=b).json()["room_id"]]
+    release, calls, inside = threading.Event(), [], []
+    original = room_a.runner.tick
+
+    def stuck():
+        calls.append(1)
+        inside.append(len(inside))
+        release.wait(10)  # A의 기록 저장·잠금 대기가 길어진 상황
+        return original()
+
+    room_a.runner.tick = stuck
+    b_ticks, tick_b = [], room_b.runner.tick
+
+    def count_b():
+        b_ticks.append(1)
+        return tick_b()
+
+    room_b.runner.tick = count_b
+    before = sim_time(client, b)
+    observed = lambda: [s["last_observed_at"] for s in state(client, b)["sources"] if s["last_observed_at"]]
+    first_observed = observed()
+    try:
+        started = time.monotonic()
+        for _ in range(12):
+            clock.advance(500)
+            assert wait_until(lambda: not room_b.busy)  # 서버의 다음 주기는 B의 이전 작업이 끝난 뒤에 온다
+            seen = len(b_ticks)
+            manager.step_all(wait=False)
+            assert wait_until(lambda: len(b_ticks) > seen), f"B가 A를 기다리느라 진행하지 못함 (B 진행 {len(b_ticks)}회, busy={room_b.busy}, error={room_b.error}, A busy={room_a.busy})"
+        # A가 막혀 있는 동안에도 B는 매번 진행하고 관측을 새로 받는다.
+        assert time.monotonic() - started < 5
+        assert len(b_ticks) >= 12 and sim_time(client, b) >= before + 5000
+        assert observed() != first_observed
+        assert state(client, b)["controller_mode"] == "NORMAL"
+        # A의 작업은 겹치지도, 쌓이지도 않는다. 막힌 한 번만 진행 중이다.
+        assert len(calls) == 1
+    finally:
+        release.set()
+    assert wait_until(lambda: not room_a.busy)
+    clock.advance(500)
+    manager.step_all(wait=False)
+    assert wait_until(lambda: len(calls) == 2), "풀린 뒤 A가 다시 진행하지 않음"
+
+
+def test_a_room_stuck_while_closing_does_not_hold_back_the_others_and_gets_no_new_work(setup):
+    client, manager, clock = setup
+    a, b = enter(client), enter(client)
+    room_a = manager.rooms[client.get("/api/room", headers=a).json()["room_id"]]
+    room_b = manager.rooms[client.get("/api/room", headers=b).json()["room_id"]]
+    release, closing, ticks_after = threading.Event(), threading.Event(), []
+    original_close = room_a.runner.close
+
+    def stuck_close():
+        closing.set()
+        release.wait(10)
+        return original_close()
+
+    room_a.runner.close = stuck_close
+    b_ticks, tick_b = [], room_b.runner.tick
+
+    def count_b():
+        b_ticks.append(1)
+        return tick_b()
+
+    room_b.runner.tick = count_b
+    try:
+        # A는 화면이 모두 닫힌 지 10분이 넘었고, B는 계속 사용 중이다.
+        room_a.last_seen -= manager.idle_seconds
+        began = time.monotonic()
+        for _ in range(4):
+            clock.advance(500)
+            assert client.get("/api/room/state", headers=b).status_code == 200
+            assert wait_until(lambda: not room_b.busy)  # 서버의 다음 주기는 B의 이전 작업이 끝난 뒤에 온다
+            seen = len(b_ticks)
+            manager.step_all(wait=False)
+            assert wait_until(lambda: len(b_ticks) > seen), "B가 A의 종료를 기다림"
+        assert closing.wait(3), "A의 만료 종료가 시작되지 않음"
+        # 만료 종료가 막혀 있어도 주기 작업은 그것을 기다리지 않았다.
+        assert time.monotonic() - began < 5, "주기 작업이 A의 종료 처리를 기다림"
+        room_a.runner.tick = lambda: ticks_after.append(1)
+        # 종료가 끝나지 않았어도 자리는 이미 반환됐고, 늦은 요청이 방을 되살리지 못한다.
+        assert manager.availability()["in_use"] == 1
+        assert client.get("/api/room/state", headers=a).status_code == 401
+        for _ in range(5):
+            clock.advance(500)
+            assert wait_until(lambda: not room_b.busy)  # 서버의 다음 주기는 B의 이전 작업이 끝난 뒤에 온다
+            seen = len(b_ticks)
+            manager.step_all(wait=False)
+            assert wait_until(lambda: len(b_ticks) > seen)
+        assert ticks_after == [], "종료 중인 방에 새 작업이 예약됨"
+    finally:
+        release.set()
+    manager.shutdown()
+
+
+def test_preview_update_does_not_block_other_requests_on_the_event_loop(setup, wfi):
+    client, manager, clock = setup
+    a = enter(client)
+    info = client.get("/api/room", headers=a).json()
+    room = manager.rooms[info["room_id"]]
+    internal = {"X-Saferoute-Room": info["room_id"], "X-Saferoute-Internal": manager.internal_token}
+    _, update = preview_update(info["run_id"], wfi)
+    release, entered = threading.Event(), threading.Event()
+    original = room.controller.snapshot
+
+    def slow_snapshot():
+        entered.set()
+        release.wait(5)  # 상태 조회가 잠금·기록 저장을 기다리는 상황
+        return original()
+
+    room.controller.snapshot = slow_snapshot
+    result = {}
+    poster = threading.Thread(target=lambda: result.update(code=client.post("/internal/preview", headers=internal, json=update).status_code))
+    poster.start()
+    try:
+        assert entered.wait(3)
+        started = time.monotonic()
+        health = client.get("/api/health")
+        elapsed = time.monotonic() - started
+        assert health.status_code == 200 and elapsed < 0.25, f"정상 확인 요청이 미리보기 처리를 {elapsed:.3f}초 기다림"
+        assert "code" not in result
+    finally:
+        release.set()
+        poster.join(5)
+    # 풀린 뒤에는 기존 검증 그대로 처리된다.
+    assert result["code"] == 204
+    room.controller.snapshot = original
+    assert client.post("/internal/preview", headers=a, json=update).status_code == 403
+    assert client.post("/internal/preview", headers=internal, json=update | {"preview": update["preview"] | {"run_id": "99999999-9999-4999-8999-999999999999"}}).status_code == 409
+
+
+class LingeringJob(FakeJob):
+    """종료 요청을 받아도 바로 죽지 않는 프로세스. 실제 종료는 시험이 정한다."""
+    def __init__(self, room, run_id):
+        super().__init__(room, run_id)
+        self.killed = False
+
+    def terminate(self): self.terminated = True
+    def kill(self): self.killed = True
+
+
+@pytest.fixture
+def lingering(setup):
+    client, manager, clock = setup
+    started = []
+
+    def launch(room, run_id):
+        started.append(LingeringJob(room, run_id))
+        return started[-1]
+
+    manager.ai.launch = launch
+    manager.ai.now = lambda: clock.mono / 1000
+    return client, manager, clock, started
+
+
+def test_next_ai_job_waits_until_the_stopped_one_has_really_exited(lingering):
+    client, manager, clock, started = lingering
+    a, b, c = enter(client), enter(client), enter(client)
+    for who in (a, b, c):
+        request_ai(client, who)
+    # 실행 중이던 A가 종료한다. 종료 요청은 갔지만 프로세스는 아직 살아 있다.
+    assert client.delete("/api/room", headers=a).status_code == 204
+    assert started[0].terminated and started[0].poll() is None
+    for _ in range(10):
+        clock.advance(100)
+        manager.step_all()
+    assert len(started) == 1, "이전 AI가 살아 있는데 다음 AI가 시작됨"
+    assert ai_state(client, b) | {"run_id": None} == {"state": "QUEUED", "position": 1, "run_id": None}
+    # 기다리는 동안 다른 방의 일반 요청은 그대로 처리된다.
+    ignite(client, b, clock, "MANUAL-F1-PASSAGE-N")
+    assert causes(client, b) == {"MANUAL-F1-PASSAGE-N"}
+    # 대기가 길어지면 강제 종료를 보내되, 실제로 끝난 것을 확인하기 전에는 여전히 시작하지 않는다.
+    clock.advance(10_000)
+    manager.step_all()
+    assert started[0].killed and len(started) == 1
+    for _ in range(5):
+        clock.advance(1000)
+        manager.step_all()
+    assert len(started) == 1, "종료를 확인하지 못했는데 자리를 반환함"
+    # 종료가 확인된 뒤에만 다음 유효한 작업이 시작된다.
+    started[0].code = -9
+    manager.step_all()
+    assert len(started) == 2 and started[1].room_id != started[0].room_id
+    assert ai_state(client, b)["state"] == "RUNNING" and ai_state(client, c)["position"] == 1
+
+
+def test_reset_while_ai_is_running_keeps_one_at_a_time_and_rejects_the_old_run(lingering):
+    client, manager, clock, started = lingering
+    a, b = enter(client), enter(client)
+    request_ai(client, a)
+    request_ai(client, b)
+    old_run = ai_state(client, a)["run_id"]
+    assert client.post("/api/room/sim/restart", headers=a).status_code == 200
+    # 초기화한 방이 곧바로 다시 요청해도, 이전 프로세스가 끝나기 전에는 아무 것도 시작하지 않는다.
+    again = request_ai(client, a).json()
+    assert again["state"] == "QUEUED" and again["run_id"] != old_run
+    for _ in range(5):
+        clock.advance(100)
+        manager.step_all()
+    assert len(started) == 1
+    started[0].code = -15
+    manager.step_all()
+    assert len(started) == 2 and started[1].run_id != old_run
+    assert sum(job.poll() is None for job in started) == 1
+
+
+def test_controller_is_closed_even_when_the_runner_fails_to_close(setup):
+    client, manager, clock = setup
+    a, b = enter(client), enter(client)
+    info = client.get("/api/room", headers=a).json()
+    room = manager.rooms[info["room_id"]]
+    controller_closed, original = [], room.controller.close
+
+    def disk_full():
+        raise OSError("scenario log could not be written")
+
+    def spy():
+        controller_closed.append(1)
+        return original()
+
+    room.runner.close, room.controller.close = disk_full, spy
+    assert client.delete("/api/room", headers=a).status_code == 204
+    assert controller_closed == [1], "실행기 종료 실패로 제어기 종료가 생략됨"
+    # 실패는 기록에 남고, 정상 종료로 치지 않는다.
+    assert manager.close_failures[info["room_id"]] == ["runner: OSError"]
+    # 반복 종료에도 안전하고, 종료된 방은 되살아나지 않는다.
+    manager.close(room, "ended")
+    assert controller_closed == [1] and manager.availability()["in_use"] == 1
+    assert client.get("/api/room/state", headers=a).status_code == 401
+    assert state(client, b)["controller_mode"] == "NORMAL"

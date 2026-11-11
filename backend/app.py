@@ -41,7 +41,8 @@ async def step_rooms_periodically(manager, interval_seconds=.1):
     while True:
         await asyncio.sleep(interval_seconds)
         try:
-            await asyncio.to_thread(manager.step_all)
+            # Schedules each room's step and returns: one slow room must not delay the next round for the others.
+            await asyncio.to_thread(manager.step_all, False)
         except Exception:
             LOGGER.exception("Room step failed; rooms keep their last state")
 
@@ -268,13 +269,16 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
     async def room_preview_update(request: Request):
         from pydantic import ValidationError
         from preview_worker.store import MAX_BODY, Update
-        room = manager().internal(request.headers.get(ROOM_HEADER), request.headers.get(INTERNAL_HEADER))
+        # This handler runs on the shared event loop. Anything that may wait on a room's lock or its log
+        # goes to a worker thread, or one slow room would stall every other request, even /api/health.
+        room = await asyncio.to_thread(manager().internal, request.headers.get(ROOM_HEADER), request.headers.get(INTERNAL_HEADER))
         body = await request.body()
         if len(body) > MAX_BODY: raise RoomError(413, "SCHEMA_VALIDATION_FAILED", "preview update too large")
         try: update = Update.model_validate(json.loads(body))
         except (ValidationError, ValueError, UnicodeError):
             raise RoomError(422, "SCHEMA_VALIDATION_FAILED", "invalid preview update") from None
-        preview_call(preview_store(room).accept, update, room.controller.snapshot(), room.controller.building)
+        await asyncio.to_thread(lambda: preview_call(
+            preview_store(room).accept, update, room.controller.snapshot(), room.controller.building))
         return Response(status_code=204)
 
     @app.get("/api/room/previews/{source_id}")
