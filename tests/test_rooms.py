@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -292,3 +293,213 @@ def test_run_evidence_stays_on_disk_after_the_room_ends(setup, tmp_path):
     run_dir = tmp_path / "runs" / "rooms" / info["room_id"] / info["run_id"]
     assert (run_dir / "events.jsonl").read_text(encoding="utf-8").count("MANUAL-F1-PASSAGE-N") >= 1
     assert '"closed": true' in (run_dir / "manifest.json").read_text(encoding="utf-8")
+
+
+# ---- 영상 AI 대기열 · 미리보기 · 상황 설명 ----
+
+class FakeJob:
+    """실제 AI 작업기 대신 쓰는 모형. 끝내거나 실패시키는 것은 시험이 정한다."""
+    def __init__(self, room, run_id):
+        self.room_id, self.run_id, self.code, self.terminated = room.room_id, run_id, None, False
+
+    def poll(self): return self.code
+    def terminate(self): self.terminated, self.code = True, -15
+
+
+@pytest.fixture
+def ai(setup):
+    client, manager, clock = setup
+    started = []
+
+    def launch(room, run_id):
+        started.append(FakeJob(room, run_id))
+        return started[-1]
+
+    manager.ai.launch = launch
+    return client, manager, clock, started
+
+
+def ai_state(client, who):
+    response = client.get("/api/room/ai", headers=who)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def request_ai(client, who):
+    return client.post("/api/room/ai", headers=who)
+
+
+def test_ai_runs_one_job_at_a_time_and_the_next_valid_job_follows(ai):
+    client, manager, clock, started = ai
+    a, b, c = enter(client), enter(client), enter(client)
+    assert ai_state(client, a)["state"] == "IDLE"
+    assert request_ai(client, a).json()["state"] == "RUNNING"
+    assert request_ai(client, b).json() | {"run_id": None} == {"state": "QUEUED", "position": 1, "run_id": None}
+    assert request_ai(client, c).json()["position"] == 2
+    for _ in range(5):
+        manager.step_all()
+    assert len(started) == 1 and sum(job.code is None for job in started) == 1
+    # 한 방에서 거듭 요청해도 대기열은 늘지 않는다.
+    for _ in range(5):
+        assert request_ai(client, b).json()["position"] == 1
+        assert request_ai(client, a).json()["state"] == "RUNNING"
+    assert len(manager.ai.jobs) == 3
+    # 대기 중인 방도 수동 화재와 대피 시뮬레이션은 그대로 쓴다.
+    ignite(client, b, clock, "MANUAL-F1-PASSAGE-N")
+    assert causes(client, b) == {"MANUAL-F1-PASSAGE-N"}
+    # 실패해도 다음 작업이 이어진다.
+    started[0].code = 1
+    manager.step_all()
+    assert ai_state(client, a)["state"] == "FAILED"
+    assert ai_state(client, b)["state"] == "RUNNING" and ai_state(client, c)["position"] == 1
+    started[1].code = 0
+    manager.step_all()
+    assert ai_state(client, b)["state"] == "DONE" and ai_state(client, c)["state"] == "RUNNING"
+    assert len(started) == 3 and [job.terminated for job in started] == [False, False, False]
+
+
+def test_ending_or_resetting_a_room_removes_its_waiting_job_and_stops_its_running_job(ai):
+    client, manager, clock, started = ai
+    a, b, c = enter(client), enter(client), enter(client)
+    for who in (a, b, c):
+        request_ai(client, who)
+    # 대기 중이던 B가 종료한다: 대기열에서 빠지고 C가 앞으로 온다.
+    assert client.delete("/api/room", headers=b).status_code == 204
+    assert ai_state(client, c)["position"] == 1 and len(started) == 1
+    # 실행 중이던 A가 초기화한다: 작업을 멈추고, 새 실행에는 이전 작업의 상태가 남지 않는다.
+    old_run = ai_state(client, a)["run_id"]
+    assert client.post("/api/room/sim/restart", headers=a).status_code == 200
+    assert started[0].terminated
+    manager.step_all()
+    assert ai_state(client, a) == {"state": "IDLE", "position": None, "run_id": None}
+    assert ai_state(client, c)["state"] == "RUNNING" and started[1].room_id != started[0].room_id
+    # 초기화한 방은 새 실행으로 다시 줄을 설 수 있다.
+    again = request_ai(client, a).json()
+    assert again["state"] == "QUEUED" and again["run_id"] != old_run
+
+
+def test_a_job_waiting_for_a_run_that_was_reset_never_starts(ai):
+    client, manager, clock, started = ai
+    a, b = enter(client), enter(client)
+    request_ai(client, a)
+    request_ai(client, b)
+    # B의 실행기가 직접 초기화된 것처럼, 알림 없이 실행만 바뀐 경우에도 옛 실행의 작업은 시작하지 않는다.
+    room_b = manager.rooms[client.get("/api/room", headers=b).json()["room_id"]]
+    room_b.runner.restart()
+    started[0].code = 0
+    manager.step_all()
+    manager.step_all()
+    assert len(started) == 1 and ai_state(client, b)["state"] == "IDLE"
+
+
+def test_late_ai_results_from_before_a_reset_are_not_applied(ai):
+    client, manager, clock, started = ai
+    a = enter(client)
+    info = client.get("/api/room", headers=a).json()
+    internal = {"X-Saferoute-Room": info["room_id"], "X-Saferoute-Internal": manager.internal_token}
+    # 초기화 전에 AI 작업기가 만들어 둔 감지 결과.
+    late = event(clock, info["run_id"], "CAM-F2-CORR-W") | dict(source_type="VIDEO_AI", confidence=0.9, media_time_ms=1000)
+    assert client.post("/api/room/sim/restart", headers=a).status_code == 200
+    response = client.post("/api/events", headers=internal, json=late)
+    assert response.status_code == 409 and response.json()["error"]["code"] == "RUN_MISMATCH"
+    assert causes(client, a) == set()
+
+
+def test_ai_without_model_or_video_is_reported_as_unavailable_not_as_detecting(setup):
+    client, manager, clock = setup
+    a = enter(client)
+    assert ai_state(client, a)["state"] == "UNAVAILABLE"
+    refused = request_ai(client, a)
+    assert refused.status_code == 503 and refused.json()["error"]["code"] == "AI_UNAVAILABLE"
+    assert manager.ai.jobs == []
+
+
+def test_a_job_that_cannot_start_fails_and_does_not_block_the_queue(ai):
+    client, manager, clock, started = ai
+    a, b = enter(client), enter(client)
+    working = manager.ai.launch
+
+    def broken(room, run_id):
+        raise OSError("model file missing")
+
+    manager.ai.launch = broken
+    assert request_ai(client, a).json()["state"] == "FAILED"
+    manager.ai.launch = working
+    assert request_ai(client, b).json()["state"] == "RUNNING"
+
+
+def preview_update(run_id, building, status="EOF"):
+    source = next(s for s in building.sources if s.source_type == "VIDEO_AI")
+    return source.source_id, dict(sequence=1, jpeg_base64=None, preview=dict(
+        schema_version=1, run_id=run_id, building_id=building.building_id, building_version=building.building_version,
+        source_id=source.source_id, generated_at="2026-11-10T01:00:00Z", freshness_ms=source.freshness_ms,
+        status=status, frame=None, error_code=None))
+
+
+def test_previews_belong_to_one_room_and_one_run(setup, wfi):
+    client, manager, clock = setup
+    a, b = enter(client), enter(client)
+    info_a, info_b = client.get("/api/room", headers=a).json(), client.get("/api/room", headers=b).json()
+    internal = lambda info: {"X-Saferoute-Room": info["room_id"], "X-Saferoute-Internal": manager.internal_token}
+    source_id, update = preview_update(info_a["run_id"], wfi)
+    read = lambda who, run: client.get(f"/api/room/previews/{source_id}?run_id={run}", headers=who)
+    # 브라우저 증표로는 미리보기를 써넣을 수 없다.
+    assert client.post("/internal/preview", headers=a, json=update).status_code == 403
+    assert client.post("/internal/preview", headers=internal(info_a), json=update).status_code == 204
+    assert read(a, info_a["run_id"]).json()["status"] == "EOF"
+    # B는 A의 결과를 보지 못하고, A의 실행 번호를 넣어도 B의 방에서 거부된다.
+    assert read(b, info_b["run_id"]).json()["status"] == "INITIALIZING"
+    assert read(b, info_a["run_id"]).status_code == 409
+    # A의 결과를 B의 방으로 보내면 실행 불일치로 거부된다.
+    assert client.post("/internal/preview", headers=internal(info_b), json=update).status_code == 409
+    # 초기화하면 이전 실행의 미리보기는 사라지고, 늦게 도착한 이전 실행의 결과도 들어오지 못한다.
+    assert client.post("/api/room/sim/restart", headers=a).status_code == 200
+    new_run = client.get("/api/room", headers=a).json()["run_id"]
+    assert read(a, new_run).json()["status"] == "INITIALIZING"
+    assert client.post("/internal/preview", headers=internal(info_a), json=update | {"sequence": 2}).status_code == 409
+    assert read(a, info_a["run_id"]).status_code == 409
+
+
+def test_explanations_describe_only_the_callers_room_and_current_run(setup):
+    from explanation_worker.config import ExplanationConfig
+    from explanation_worker.service import Service
+    from test_explanation_service import MemoryJournal, response
+    client, manager, clock = setup
+    calls = []
+
+    def provider(basis):
+        calls.append(basis["run_id"])
+        return response()
+
+    manager.explainer = lambda room: Service(ExplanationConfig(), provider, MemoryJournal(),
+                                             utcnow=clock.utcnow, monotonic=lambda: clock.mono / 1000)
+    a, b = enter(client), enter(client)
+    run_a, run_b = state(client, a)["run_id"], state(client, b)["run_id"]
+
+    def explain(who):
+        for _ in range(20):
+            value = client.get("/api/room/explanations/current", headers=who)
+            assert value.status_code == 200, value.text
+            if value.json()["status"] != "PENDING": break
+            time.sleep(.01)
+        return value.json()
+
+    first = explain(a)
+    assert first["run_id"] == run_a and first["status"] == "READY"
+    assert explain(b)["run_id"] == run_b
+    assert set(calls) == {run_a, run_b}
+    # 초기화하면 이전 실행의 설명은 새 실행에 나오지 않는다.
+    assert client.post("/api/room/sim/restart", headers=a).status_code == 200
+    for _ in range(3):
+        clock.advance(100)
+        manager.step_all()
+    after = client.get("/api/room/explanations/current", headers=a).json()
+    assert after["run_id"] != run_a and after["status"] != "READY"
+    assert client.get("/api/room/explanations/current", headers={}).status_code == 401
+
+
+def test_explanation_is_reported_unavailable_when_not_configured(setup):
+    client, manager, clock = setup
+    a = enter(client)
+    missing = client.get("/api/room/explanations/current", headers=a)
+    assert missing.status_code == 503 and missing.json()["error"]["code"] == "EXPLANATION_UNAVAILABLE"

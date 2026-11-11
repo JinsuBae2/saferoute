@@ -102,15 +102,94 @@ class Room:
                 "idle_seconds": manager.idle_seconds, **manager.availability()}
 
 
+class AiQueue:
+    """Video AI analysis for all rooms, one job at a time; the rest wait in order.
+
+    A job belongs to one room and one run. Ending or resetting the room removes its waiting job and
+    stops its running one, and a job whose run is no longer current is never started. Results that
+    still arrive late carry the old run_id and are refused by that room's controller.
+    """
+    def __init__(self, launch=None):
+        # launch(room, run_id) -> handle with poll() -> None | exit code, and terminate(). None: no model/video here.
+        self.launch = launch
+        self.lock = RLock()
+        self.jobs = []      # waiting and running, in order; at most one has a handle
+        self.finished = {}  # room_id -> (run_id, "DONE" | "FAILED")
+
+    def status(self, room):
+        run_id = room.runner.run_id
+        with self.lock:
+            waiting = [job for job in self.jobs if job["handle"] is None]
+            for job in self.jobs:
+                if job["room_id"] == room.room_id and job["run_id"] == run_id:
+                    running = job["handle"] is not None
+                    return {"state": "RUNNING" if running else "QUEUED",
+                            "position": None if running else waiting.index(job) + 1, "run_id": run_id}
+            done = self.finished.get(room.room_id)
+            if done is not None and done[0] == run_id:
+                return {"state": done[1], "position": None, "run_id": run_id}
+            return {"state": "IDLE" if self.launch is not None else "UNAVAILABLE", "position": None, "run_id": None}
+
+    def request(self, room, rooms):
+        if self.launch is None:
+            raise RoomError(503, "AI_UNAVAILABLE", "이 서버에는 영상 AI 분석이 연결되어 있지 않습니다")
+        run_id = room.runner.run_id
+        with self.lock:
+            # One job per room and run: repeated requests cannot grow the queue.
+            if not any(job["room_id"] == room.room_id and job["run_id"] == run_id for job in self.jobs):
+                self.finished.pop(room.room_id, None)
+                self.jobs.append({"room_id": room.room_id, "run_id": run_id, "handle": None})
+        self.step(rooms)
+        return self.status(room)
+
+    def drop(self, room, reason=None):
+        """The room ended or was reset: forget its work."""
+        with self.lock:
+            mine = [job for job in self.jobs if job["room_id"] == room.room_id]
+            self.jobs = [job for job in self.jobs if job["room_id"] != room.room_id]
+            self.finished.pop(room.room_id, None)
+        for job in mine:
+            if job["handle"] is not None:
+                try: job["handle"].terminate()
+                except Exception: LOGGER.exception("AI job for room %s did not stop", room.room_id)
+
+    def step(self, rooms):
+        """Collect a finished job, then start the next one that is still valid. rooms: live rooms by id."""
+        with self.lock:
+            running = next((job for job in self.jobs if job["handle"] is not None), None)
+            if running is not None:
+                code = running["handle"].poll()
+                if code is None: return
+                self.jobs.remove(running)
+                self.finished[running["room_id"]] = (running["run_id"], "DONE" if code == 0 else "FAILED")
+            while self.jobs:
+                job = self.jobs[0]
+                room = rooms.get(job["room_id"])
+                if room is None or room.closed or room.runner.run_id != job["run_id"]:
+                    self.jobs.pop(0)  # its room or run is gone; never start it
+                    continue
+                try:
+                    job["handle"] = self.launch(room, job["run_id"])
+                    return
+                except Exception:
+                    LOGGER.exception("AI job for room %s could not start", job["room_id"])
+                    self.jobs.pop(0)
+                    self.finished[job["room_id"]] = (job["run_id"], "FAILED")
+
+
 class RoomManager:
-    def __init__(self, building, scenario, runs_dir, *, capacity=5, idle_seconds=600, clock=None, now=None):
+    def __init__(self, building, scenario, runs_dir, *, capacity=5, idle_seconds=600, clock=None, now=None,
+                 ai_launch=None, explainer=None):
         self.building, self.scenario, self.runs_dir = building, scenario, Path(runs_dir) / "rooms"
         self.capacity, self.idle_seconds = capacity, idle_seconds
         self.clock, self.now = clock, now or time.monotonic
         self.lock = RLock()
         self.rooms = {}
         self.preparing = 0
-        self.listeners = []  # called with (room, reason) after a room is closed or reset
+        self.ai = AiQueue(ai_launch)
+        # explainer(room) -> explanation Service for that room, or None when explanations are not configured here.
+        self.explainer = explainer
+        self.listeners = [self.ai.drop, self._forget_run]  # called with (room, reason) when a room is closed or reset
         # Internal callers (AI worker) prove themselves with this, never with a browser cookie.
         self.internal_token = secrets.token_urlsafe(32)
         self.pool = ThreadPoolExecutor(max_workers=capacity, thread_name_prefix="room")
@@ -198,6 +277,11 @@ class RoomManager:
         room.runner.restart()
         room.error = None
 
+    @staticmethod
+    def _forget_run(room, reason):
+        # Preview frames and detections belong to the run that produced them.
+        if reason == "reset": room.extras.pop("preview", None)
+
     def _notify(self, room, reason):
         for listener in self.listeners:
             try: listener(room, reason)
@@ -212,6 +296,9 @@ class RoomManager:
                 self.close(room, "expired")
         # Rooms tick side by side so a slow or broken room cannot hold the others back.
         list(self.pool.map(Room.step, [room for room in rooms if not room.closed]))
+        with self.lock:
+            live = dict(self.rooms)
+        self.ai.step(live)
 
     def shutdown(self):
         with self.lock:

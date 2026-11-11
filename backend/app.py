@@ -6,6 +6,9 @@ import json
 import logging
 import os
 from pathlib import Path
+import subprocess
+import sys
+from threading import RLock
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -41,6 +44,41 @@ async def step_rooms_periodically(manager, interval_seconds=.1):
             await asyncio.to_thread(manager.step_all)
         except Exception:
             LOGGER.exception("Room step failed; rooms keep their last state")
+
+
+def ai_launcher(manager, runs_root):
+    """Start the existing AI worker for one room, or None when no model/video is configured on this server."""
+    config, video = os.environ.get("SAFEROUTE_AI_CONFIG_FILE"), os.environ.get("SAFEROUTE_AI_VIDEO_FILE")
+    if not config or not video or not Path(config).is_file() or not Path(video).is_file():
+        return None
+    origin = os.environ.get("SAFEROUTE_SELF_ORIGIN", "http://127.0.0.1:8000")
+
+    def launch(room, run_id):
+        # The worker names its room with the internal credential; it never holds a browser cookie.
+        environment = os.environ | {"SAFEROUTE_ROOM_ID": room.room_id, "SAFEROUTE_INTERNAL_TOKEN": manager.internal_token}
+        return subprocess.Popen([sys.executable, "-m", "ai_worker", "--config", config, "--video", video,
+                                 "--controller", origin, "--preview-url", origin,
+                                 "--runs-dir", str(Path(runs_root) / "rooms" / room.room_id)],
+                                cwd=ROOT, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return launch
+
+
+def room_explainer(runs_root):
+    """One explanation service per room from the existing worker's parts, or None when not configured."""
+    path = os.environ.get("SAFEROUTE_EXPLANATION_CONFIG")
+    if not path: return None
+    from explanation_worker.bedrock import Bedrock
+    from explanation_worker.config import ExplanationConfig
+    from explanation_worker.journal import Journal
+    from explanation_worker.service import Service
+    config = ExplanationConfig.model_validate(json.loads(Path(path).read_text(encoding="utf-8")))
+    model = []
+
+    def invoke(basis):
+        if not model: model.append(Bedrock(config))
+        return model[0](basis)
+
+    return lambda room: Service(config, invoke, Journal(Path(runs_root) / "rooms" / room.room_id / "explanations"))
 
 
 def control_routes(controller_of):
@@ -95,6 +133,8 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
         if rooms is None and scenario_file:
             from scenario_runner.config import load_scenario
             app.state.rooms = RoomManager(configured_building, load_scenario(Path(scenario_file), configured_building), root)
+            app.state.rooms.ai.launch = ai_launcher(app.state.rooms, root)
+            app.state.rooms.explainer = room_explainer(root)
         tasks = [asyncio.create_task(expire_periodically(app.state.controller))]
         if app.state.rooms is not None and room_autotick:
             tasks.append(asyncio.create_task(step_rooms_periodically(app.state.rooms)))
@@ -197,6 +237,73 @@ def create_app(*, building=None, runs_dir=None, clock=None, operator_id=None, ro
         room = own_room(request)
         manager().restart(room)
         return room.runner.state()
+
+    @app.get("/api/room/ai")
+    def room_ai(request: Request): return manager().ai.status(own_room(request))
+
+    @app.post("/api/room/ai")
+    def room_ai_request(request: Request):
+        rooms = manager()
+        with rooms.lock:
+            live = dict(rooms.rooms)
+        return rooms.ai.request(own_room(request), live)
+
+    # Preview frames: written only by the room's AI worker (internal credential), read only by that room's browser.
+    def preview_store(room):
+        from preview_worker.store import Store
+        clock_now = rooms_clock()
+        return room.extras.setdefault("preview", Store(clock_now) if clock_now else Store())
+
+    def rooms_clock():
+        clock_of_rooms = manager().clock
+        return clock_of_rooms.utcnow if clock_of_rooms is not None else None
+
+    def preview_call(function, *args):
+        from preview_worker.store import PreviewError
+        try: return function(*args)
+        except PreviewError as error:
+            raise RoomError(error.status, error.code, error.code) from None
+
+    @app.post("/internal/preview")
+    async def room_preview_update(request: Request):
+        from pydantic import ValidationError
+        from preview_worker.store import MAX_BODY, Update
+        room = manager().internal(request.headers.get(ROOM_HEADER), request.headers.get(INTERNAL_HEADER))
+        body = await request.body()
+        if len(body) > MAX_BODY: raise RoomError(413, "SCHEMA_VALIDATION_FAILED", "preview update too large")
+        try: update = Update.model_validate(json.loads(body))
+        except (ValidationError, ValueError, UnicodeError):
+            raise RoomError(422, "SCHEMA_VALIDATION_FAILED", "invalid preview update") from None
+        preview_call(preview_store(room).accept, update, room.controller.snapshot(), room.controller.building)
+        return Response(status_code=204)
+
+    @app.get("/api/room/previews/{source_id}")
+    def room_preview(request: Request, source_id: str, run_id: str):
+        room = own_room(request)
+        value = preview_call(preview_store(room).current, room.controller.snapshot(), room.controller.building, run_id, source_id)
+        return value.model_dump(mode="json")
+
+    @app.get("/api/room/preview-frames/{frame_id}.jpg")
+    def room_preview_image(request: Request, frame_id: str, run_id: str, source_id: str):
+        room = own_room(request)
+        jpeg = preview_call(preview_store(room).image, room.controller.snapshot(), room.controller.building, run_id, source_id, frame_id)
+        return Response(jpeg, media_type="image/jpeg", headers={"X-Preview-Frame-Id": frame_id})
+
+    @app.get("/api/room/explanations/current")
+    def room_explanation(request: Request):
+        rooms, room = manager(), own_room(request)
+        if rooms.explainer is None:
+            raise RoomError(503, "EXPLANATION_UNAVAILABLE", "이 서버에는 상황 설명이 연결되어 있지 않습니다")
+        with rooms.lock:
+            # One explanation service per room; it only ever sees that room's state.
+            service = room.extras.get("explanation") or room.extras.setdefault("explanation", rooms.explainer(room))
+            gate = room.extras.setdefault("explanation_lock", RLock())
+        with gate:
+            value = service.tick(room.controller.snapshot())
+            # Same re-check as the standalone reader: READY must still match the state after journal I/O.
+            if value.status == "READY": value = service.tick(room.controller.snapshot())
+        return JSONResponse(value.model_dump(mode="json"), headers={
+            "X-Explanation-Server-Time": service.utcnow().isoformat().replace("+00:00", "Z")})
 
     app.include_router(control_routes(lambda request: own_room(request).controller), prefix="/api/room")
     app.include_router(control_routes(shared_or_internal), prefix="/api")
