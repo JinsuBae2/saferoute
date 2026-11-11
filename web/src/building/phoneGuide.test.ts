@@ -33,6 +33,17 @@ describe("휴대폰 대피 안내", () => {
     expect(guide.instruction).toContain("2층");
     expect(guide.instruction).toContain("내려");
   });
+  it("계단 이동 중에는 출발층 지도와 도착층을 구분하고 도착하면 지도를 바꾼다", () => {
+    const path = ["F3-S-A", "F2-S-A", "F1-S-A", "F1-X-N"];
+    const onStairs = phoneGuidance(building, null, state(path), { ...pose(), toNodeId: "F2-S-A" }, false);
+    expect(onStairs).toMatchObject({ floorId: "F3", floorTransition: "3층 → 2층", mapHint: "2층 도착하면 지도 전환" });
+    const secondFloor = phoneGuidance(building, null, state(path.slice(1)), { ...pose("F2-S-A"), toNodeId: "F1-S-A" }, false);
+    expect(secondFloor).toMatchObject({ floorId: "F2", floorTransition: "2층 → 1층", mapHint: "1층 도착하면 지도 전환" });
+    const firstFloor = phoneGuidance(building, null, state(path.slice(2)), pose("F1-S-A"), false);
+    expect(firstFloor).toMatchObject({ floorId: "F1", floorTransition: null });
+    const waiting = phoneGuidance(building, null, state(path), { ...pose(), moving: false }, false);
+    expect(waiting).toMatchObject({ floorId: "F3", floorTransition: null });
+  });
   it("통신 끊김·새 실행·차단 상태에는 옛 경로를 주지 않는다", () => {
     expect(phoneGuidance(building, null, state(), pose(), true).kind).toBe("UNAVAILABLE");
     expect(phoneGuidance(building, null, { ...state(), run_id: "r2" }, pose(), false).kind).toBe("UNAVAILABLE");

@@ -20,6 +20,7 @@ export function PhoneGuide({ building, display, geometry, state, pose, stale }: 
   }, [scan, qr?.sign_id]);
   const guide = pose === null ? null : phoneGuidance(building, display, state, pose, stale);
   const floorId = pose === null ? null : building.nodes.find(node => node.node_id === pose.routeNodeId)?.floor_id;
+  const floorLabel = display?.floor_labels[floorId ?? ""] ?? building.floors.find(f => f.floor_id === floorId)?.label ?? "위치 확인 중";
   const floor = geometry.floors.find(f => f.floor_id === floorId);
   const points = floor?.slab ?? [];
   const minX = Math.min(...points.map(p => p.x)) - 2;
@@ -56,8 +57,12 @@ export function PhoneGuide({ building, display, geometry, state, pose, stale }: 
               <span className="phone-arrow" aria-hidden="true" style={{ transform: `rotate(${guide?.kind === "ROUTE" && !guide.stairs ? guide.arrow : 0}deg)` }}>{guide?.kind === "ROUTE" ? guide.stairs ? "↘" : "↑" : "!"}</span>
               <div><strong>{guide?.instruction ?? "현재 위치 확인 중"}</strong><p>{guide?.detail ?? "선택한 사람의 위치를 연결합니다"}</p></div>
             </div>
-            <div className="phone-map-title"><strong>{guide?.kind === "ROUTE" ? guide.floorLabel : display?.floor_labels[floorId ?? ""] ?? "현재 층"}</strong><span>내 위치와 대피 경로</span></div>
-            {floor && pose && <svg className="phone-map" viewBox={`${minX} ${minZ} ${width} ${height}`} role="img" aria-label="현재 층 대피 미니맵">
+            <div className="phone-floor-info" role="status">
+              <strong>{guide?.kind === "ROUTE" && guide.floorTransition !== null ? guide.floorTransition : `${stale ? "마지막 확인" : "현재"} ${floorLabel}`}</strong>
+              <span>{guide?.kind === "ROUTE" && guide.floorTransition !== null ? "계단 이동 중" : "내 위치"}</span>
+            </div>
+            <div className="phone-map-title"><strong>{floorLabel} 지도</strong><span>{guide?.kind === "ROUTE" ? guide.mapHint : "현재 위치만 표시"}</span></div>
+            {floor && pose && <svg key={floor.floor_id} className="phone-map" viewBox={`${minX} ${minZ} ${width} ${height}`} role="img" aria-label={`${floorLabel} 대피 미니맵`}>
               <polygon points={floor.slab.map(p => `${p.x},${p.z}`).join(" ")} fill="#e5e8e8" stroke="#a6afb1" strokeWidth=".4"/>
               {floor.walls.map(([x0,z0,x1,z1],i) => <rect key={i} x={x0} y={z0} width={x1-x0} height={z1-z0} fill="#899599"/>)}
               {floor.slab_holes.map((hole,i) => <polygon key={i} points={hole.polygon.map(p=>`${p.x},${p.z}`).join(" ")} fill="#f7faf9"/>)}
