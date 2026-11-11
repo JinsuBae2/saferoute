@@ -15,11 +15,11 @@
 .phone-status--alert>span { background:#c65035; }
 .phone-direction { display:flex; gap:9px; align-items:center; margin:12px 10px 10px; padding:11px 9px; border-radius:11px; background:#164c80; color:white; min-height:68px; }
 .phone-arrow { width:28px; flex-shrink:0; text-align:center; font-size:37px; line-height:1; font-weight:800; }
-.phone-direction strong { display:block; font-size:15px; line-height:1.35; word-break:keep-all; }
+.phone-direction strong { display:block; font-size:18px; line-height:1.35; word-break:keep-all; }
 .phone-direction p { font-size:10px; margin:5px 0 0; line-height:1.4; opacity:.85; word-break:keep-all; }
 .phone-direction--paused { background:#7c412e; }
 .phone-floor-info { display:flex; align-items:center; justify-content:space-between; gap:6px; margin:0 13px 7px; color:#164c80; }
-.phone-floor-info strong { font-size:22px; line-height:1.2; letter-spacing:-.7px; }
+.phone-floor-info strong { font-size:15px; line-height:1.2; letter-spacing:-.7px; }
 .phone-floor-info span { font-size:9px; white-space:nowrap; }
 .phone-map-title { display:flex; align-items:center; gap:7px; padding:0 13px; font-size:11px; }
 .phone-map-title span { font-size:9px; color:#59707a; }

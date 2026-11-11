@@ -54,7 +54,7 @@ export function PhoneGuide({ building, display, geometry, state, pose, stale }: 
             <small>장면 기반 QR 인식 시연</small>
           </div> : <>
             <div className={`phone-direction${guide?.kind !== "ROUTE" ? " phone-direction--paused" : ""}`}>
-              <span className="phone-arrow" aria-hidden="true" style={{ transform: `rotate(${guide?.kind === "ROUTE" && !guide.stairs ? guide.arrow : 0}deg)` }}>{guide?.kind === "ROUTE" ? guide.stairs ? "↘" : "↑" : "!"}</span>
+              <span className="phone-arrow" aria-hidden="true">{guide?.kind === "ROUTE" ? guide.icon : "!"}</span>
               <div><strong>{guide?.instruction ?? "현재 위치 확인 중"}</strong><p>{guide?.detail ?? "선택한 사람의 위치를 연결합니다"}</p></div>
             </div>
             <div className="phone-floor-info" role="status">

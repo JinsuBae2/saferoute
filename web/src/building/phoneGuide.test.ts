@@ -7,7 +7,7 @@ import type { FollowPose } from "./phoneGuide";
 
 const building = rawBuilding as unknown as Building;
 const at = (id: string) => building.nodes.find(n => n.node_id === id)!;
-const pose = (id = "F3-S-A"): FollowPose => ({ ...at(id).position, yaw: 0, nodeId: id, toNodeId: null, routeNodeId: id, personIndex: 15, runId: "r1", moving: true, evacuating: true });
+const pose = (id = "F3-S-A"): FollowPose => ({ ...at(id).position, yaw: 0, nodeId: id, toNodeId: null, routeNodeId: id, personIndex: 15, runId: "r1", progress: 0, moving: true, evacuating: true });
 const state = (path = ["F3-S-A", "F2-S-A", "F1-S-A", "F1-X-N"]): StateSnapshot => ({
   run_id: "r1", building_id: building.building_id, building_version: building.building_version,
   routes: [{ node_id: path[0], next_node_id: path[1], exit_id: "EXIT-N", path_node_ids: path, reason_codes: [], cost: 1 }],
@@ -47,6 +47,7 @@ describe("휴대폰 대피 안내", () => {
   it("통신 끊김·새 실행·차단 상태에는 옛 경로를 주지 않는다", () => {
     expect(phoneGuidance(building, null, state(), pose(), true).kind).toBe("UNAVAILABLE");
     expect(phoneGuidance(building, null, { ...state(), run_id: "r2" }, pose(), false).kind).toBe("UNAVAILABLE");
+    expect(phoneGuidance(building, null, state(), { ...pose(), progress: undefined as unknown as number }, false).kind).toBe("UNAVAILABLE");
     const blocked = state();
     blocked.routes[0].reason_codes = ["NO_REACHABLE_EXIT"];
     expect(phoneGuidance(building, null, blocked, pose(), false).kind).toBe("BLOCKED");
@@ -72,5 +73,37 @@ describe("휴대폰 대피 안내", () => {
     const sign = building.signs.find(s => at(s.node_id).floor_id === "F1")!;
     expect(nearbyQr(building, pose(sign.node_id))?.sign_id).toBe(sign.sign_id);
     expect(nearbyQr(building, { ...pose("F3-D-R301"), x: at(sign.node_id).position.x, z: at(sign.node_id).position.z })).toBeNull();
+  });
+});
+
+describe("몇 m 앞 회전 안내", () => {
+  const points = [["A", 0, 0], ["B", 0, 4], ["C", 0, 10], ["D", -8, 10], ["E", -8, 18]] as const;
+  const navBuilding: Building = { ...building, nodes: points.map(([id,x,z]) => ({ ...at("F3-S-A"), node_id:id, position:{x,y:8,z} })) };
+  const navPose: FollowPose = { ...pose(), nodeId:"A", routeNodeId:"A", toNodeId:"B", progress:.5, x:0, z:2 };
+  const path = points.map(([id]) => id);
+
+  it("직진 중간 지점은 건너뛰고 실제 남은 경로 길이로 8m 앞 우회전을 안내한다", () => {
+    expect(phoneGuidance(navBuilding, null, state(path), navPose, false)).toMatchObject({ instruction:"약 8m 앞에서 우회전", distanceMetres:8, icon:"↱" });
+  });
+  it("이동하면 거리가 줄고 갈림길 직전에는 지금 우회전으로 바뀐다", () => {
+    const nearing = { ...navPose, nodeId:"B", routeNodeId:"B", toNodeId:"C", progress:.9, z:9.4 };
+    expect(phoneGuidance(navBuilding, null, state(path.slice(1)), nearing, false)).toMatchObject({ instruction:"지금 우회전", icon:"↱" });
+    const afterTurn = { ...navPose, nodeId:"C", routeNodeId:"C", toNodeId:"D", progress:0, z:10 };
+    expect(phoneGuidance(navBuilding, null, state(path.slice(2)), afterTurn, false)).toMatchObject({ instruction:"약 8m 앞에서 좌회전", icon:"↰" });
+  });
+  it("주위를 둘러보거나 화면 인물에 좌우 간격이 있어도 회전 방향과 거리는 바뀌지 않는다", () => {
+    expect(phoneGuidance(navBuilding, null, state(path), { ...navPose, yaw:Math.PI, x:.35, z:2.25 }, false)).toMatchObject({ instruction:"약 8m 앞에서 우회전", distanceMetres:8 });
+  });
+  it("다음 층 노드까지 직선으로 재지 않고 계단 입구까지의 거리와 내려갈 층을 안내한다", () => {
+    const down = { ...navBuilding, nodes:navBuilding.nodes.map(n => n.node_id === "D" ? { ...n, floor_id:"F2", position:{...n.position,y:4} } : n) };
+    expect(phoneGuidance(down, null, state(path.slice(0,4)), navPose, false)).toMatchObject({ instruction:"약 8m 직진 후 계단", detail:"2층으로 내려가세요", distanceMetres:8, icon:"↘" });
+  });
+  it("회전 없는 경로에서는 출구까지 남은 거리를 안내한다", () => {
+    expect(phoneGuidance(navBuilding, null, state(path.slice(0,3)), navPose, false)).toMatchObject({ instruction:"약 8m 앞 출구", distanceMetres:8 });
+  });
+  it("이동 중 경로가 바뀌면 이전 우회전 안내를 남기지 않는다", () => {
+    const changed = state(["A", "D", "E"]);
+    expect(phoneGuidance(navBuilding, null, changed, navPose, false)).toMatchObject({ instruction:"경로 변경 확인 중", distanceMetres:null });
+    expect(phoneGuidance(navBuilding, null, changed, navPose, true).kind).toBe("UNAVAILABLE");
   });
 });

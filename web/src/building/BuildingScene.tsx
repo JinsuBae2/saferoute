@@ -767,7 +767,7 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
         // 계단을 걷는 동안의 지점은 떠나온 층의 계단 지점이다. 아래층에 닿아야 그 층의 출구 유도음 대상이 된다.
         live.onListener?.({ x: camera.position.x, z: camera.position.z, yaw: viewYaw, nodeId: followed.from, toNodeId: followed.to,
           routeNodeId: followed.returning && followed.to !== null ? followed.to : followed.from,
-          personIndex: live.follow, runId: live.state.run_id, moving: followed.status === "MOVING",
+          personIndex: live.follow, runId: live.state.run_id, progress: followed.progress, moving: followed.status === "MOVING",
           evacuating: followed.started === true && followed.status !== "OUT" });
       }
       const zoneId = live.nodeById.get(followed.from)?.zone_id;
