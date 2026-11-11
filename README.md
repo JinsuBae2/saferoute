@@ -108,6 +108,26 @@ B02 집중 검사: `python -m pytest tests/test_routing.py -q`. G01~G10의 전�
 
 B03 집중 검사: `python -m pytest tests/test_sign_guidance.py -q`. 정면·반대 면 매핑, 두 sign_id의 상태 분리, 명령 갱신·만료, 변조·역순·중복 ACK, reset·동시 요청·로그 실패를 확인합니다. 시험 클라이언트의 ACK는 실제 브라우저 화면이나 등기구를 관찰한 증거가 아닙니다. P01·I01의 두 화면 연결과 V06 검수는 별도로 수행합니다.
 
+## 개인 체험방 (동시 최대 5개)
+
+방문자마다 따로 조작하는 체험방입니다. 한 사람이 화재를 내거나 초기화해도 다른 사람에게 영향을 주지 않습니다. 기존 공동 시연(`/#/`, `/api`, `/sim`)은 그대로이고, 개인 체험방은 `/#/room`에서 시작합니다.
+
+```sh
+SAFEROUTE_BUILDING_FILE=data/space/wfi-v1.json \
+SAFEROUTE_ROOM_SCENARIO_FILE=data/scenarios/wfi-idle.json \
+python -m uvicorn backend.app:create_app --factory --host 127.0.0.1 --port 8000 --workers 1
+```
+
+- `SAFEROUTE_ROOM_SCENARIO_FILE`을 주지 않으면 방 기능은 꺼져 있고 `POST /api/rooms`는 503(`ROOMS_UNAVAILABLE`)입니다. 사용자마다 서버나 컨테이너를 띄우지 않고, 이 프로세스 안에서 방마다 제어기와 시뮬레이션 실행기를 하나씩 둡니다. 반드시 worker 1개로 실행합니다.
+- 입장: `POST /api/rooms`. 빈자리가 있으면 방을 만들고 HttpOnly 쿠키로 접속 증표를 줍니다. 같은 브라우저의 다른 탭은 같은 방으로 돌아갑니다. 준비 중인 방을 포함해 5개가 차면 409(`ROOM_FULL`)입니다.
+- 내 방의 API는 `/api/room/...`입니다(`state`, `events`, `control/clear`, `signs/{id}/command`·`ack`, `sim/state`, `sim/restart`, `ai`, `previews/...`, `explanations/current`). 어느 방인지는 쿠키로만 정합니다. 방 번호나 실행 번호를 안다고 다른 방에 닿을 수 없습니다.
+- 방 번호는 초기화해도 유지되고, 실행 번호(run_id)는 `POST /api/room/sim/restart`마다 새로 발급됩니다. 이전 실행의 요청·AI 결과는 `RUN_MISMATCH`로 거부됩니다.
+- 종료: `DELETE /api/room`. 사용자 화면의 요청이 10분 동안 없으면 자동 종료합니다. 실행기와 AI 같은 내부 요청은 이 시간을 늘리지 않습니다. 종료해도 실행 증거는 `runs/rooms/<방 번호>/<run_id>/`에 남습니다.
+- 서버를 다시 시작하면 진행 중이던 방은 사라지고, 화면은 "체험이 종료되었습니다. 새 체험을 시작해 주세요"를 보여 줍니다.
+- 영상 AI는 서버 전체에서 한 번에 한 방만 분석하고 나머지는 대기합니다. `SAFEROUTE_AI_CONFIG_FILE`, `SAFEROUTE_AI_VIDEO_FILE`이 실제 파일을 가리킬 때만 켜지고, 아니면 화면에 "미연결"로 표시합니다. 작업기는 `SAFEROUTE_SELF_ORIGIN`(기본 `http://127.0.0.1:8000`)으로 접속하며 브라우저 쿠키가 아닌 내부 증표를 씁니다.
+- 방의 상황 설명은 `SAFEROUTE_EXPLANATION_CONFIG`가 있을 때만 켜집니다.
+- 부하 확인: `python -m tools.room_load --origin http://127.0.0.1:8000 --minutes 30 --server-pid <PID>`. 집중 검사: `python -m pytest tests/test_rooms.py -q`.
+
 ## 관제 없이 연기 시나리오 실행
 
 가상환경을 활성화한 터미널에서 건물·시나리오를 검사합니다. `two-route-smoke.json`은 사람이 읽는 Q02 시험 계획, `two-route-smoke.runtime.json`은 실행 설정입니다.
