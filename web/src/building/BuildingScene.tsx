@@ -1729,7 +1729,10 @@ export function BuildingScene({ geometry, building, display, showNames = true, s
         const sprite = createSmokeSprite(); handles.smokeGroup.add(sprite);
         entry = {puff:{sprite,zoneId:cell.zone_id,baseY,x:cell.position.x,z:cell.position.z,seed:(index*.3819+.2)%1},smoke:cell.smoke};
         handles.fieldPuffs.set(key,entry);
-      } else { entry.smoke=cell.smoke; entry.puff={...entry.puff,baseY}; }
+      } else {
+        entry.smoke=cell.smoke;
+        entry.puff={...entry.puff,baseY,x:cell.position.x,z:cell.position.z,zoneId:cell.zone_id};
+      }
     });
 
     // 고른 카메라의 설치 위치 강조(이슈 #74). 관측 구역(바닥 판)과 달리 설치 지점만 가리킨다.
